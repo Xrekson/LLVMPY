@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Steel Futures QA - Fetch Streaming Client</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 40px; }
+        .container { max-width: 800px; margin: 0 auto; }
+        .input-group { margin-bottom: 20px; }
+        input, textarea, button { width: 100%; padding: 10px; margin: 5px 0; }
+        textarea { height: 100px; }
+        #response { 
+            border: 1px solid #ccc; 
+            padding: 15px; 
+            margin-top: 20px; 
+            min-height: 200px;
+            white-space: pre-wrap;
+            background: #f9f9f9;
+            font-family: monospace;
+        }
+        .token { display: inline; }
+        .complete { color: green; font-weight: bold; }
+        .error { color: red; }
+        .context { color: blue; }
+        .loading { color: #666; }
+        .stats { color: #888; font-size: 0.9em; margin-top: 10px; }
+        button:disabled { background-color: #cccccc; cursor: not-allowed; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Steel Futures QA - Fetch Streaming Demo</h1>
+        
+        <div class="input-group">
+            <label for="question">Question:</label>
+            <textarea id="question" placeholder="Ask about steel futures data...">What was the highest price in the dataset and when did it occur?</textarea>
+        </div>
+        
+        <div class="input-group">
+            <label for="topK">Top K Context Rows:</label>
+            <input type="number" id="topK" value="3" min="1" max="20">
+        </div>
+
+        <div class="input-group">
+            <label for="temperature">Temperature:</label>
+            <input type="range" id="temperature" min="0" max="1" step="0.1" value="0.1">
+            <span id="tempValue">0.1</span>
+        </div>
+        
+        <button id="startBtn" onclick="startStreaming()">Start Streaming Query</button>
+        <button id="stopBtn" onclick="stopStreaming()" style="background: #ff4444;" disabled>Stop Streaming</button>
+        <button onclick="clearResponse()" style="background: #cccccc;">Clear</button>
+
+        <div class="stats" id="stats">
+            Status: Ready
+        </div>
+        
+        <div id="response">Response will appear here...</div>
+    </div>
+
+    <script>
+        let controller = null;
+        let isStreaming = false;
+        let startTime = null;
+        let tokenCount = 0;
+
+        function updateStats(status, additional = '') {
+            const stats = document.getElementById('stats');
+            let statsText = `Status: ${status}`;
+            if (additional) {
+                statsText += ` | ${additional}`;
+            }
+            stats.textContent = statsText;
+        }
+
+        function updateButtons(streaming) {
+            document.getElementById('startBtn').disabled = streaming;
+            document.getElementById('stopBtn').disabled = !streaming;
+        }
+
+        async function startStreaming() {
+            const question = document.getElementById('question').value;
+            const topK = document.getElementById('topK').value;
+            const temperature = document.getElementById('temperature').value;
+            
+            if (!question.trim()) {
+                alert('Please enter a question');
+                return;
+            }
+
+            // Clear previous response
+            document.getElementById('response').innerHTML = '';
+            updateStats('Connecting...');
+            updateButtons(true);
+            
+            // Reset counters
+            startTime = Date.now();
+            tokenCount = 0;
+            isStreaming = true;
+            controller = new AbortController();
+            
+            try {
+                const response = await fetch('http://localhost:8000/query-stream', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                        question: question,
+                        top_k: parseInt(topK),
+                        temperature: parseFloat(temperature)
+                    }),
+                    signal: controller.signal
+                });
+
+                if (!response.ok) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                updateStats('Streaming...');
+
+                while (isStreaming) {
+                    const { value, done } = await reader.read();
+                    
+                    if (done) {
+                        break;
+                    }
+
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    
+                    // Keep the last incomplete line in buffer
+                    buffer = lines.pop() || '';
+
+                    for (const line of lines) {
+                        if (line.startsWith('data: ')) {
+                            const dataStr = line.slice(6); // Remove 'data: ' prefix
+                            
+                            if (dataStr.trim() === '') continue;
+                            
+                            try {
+                                const data = JSON.parse(dataStr);
+                                processStreamEvent(data);
+                            } catch (e) {
+                                console.error('Error parsing JSON:', e, 'Raw:', dataStr);
+                            }
+                        }
+                    }
+                }
+
+                if (isStreaming) {
+                    updateStats('Completed', `Tokens: ${tokenCount} | Time: ${((Date.now() - startTime) / 1000).toFixed(2)}s`);
+                }
+
+            } catch (error) {
+                if (error.name === 'AbortError') {
+                    updateStats('Stopped by user', `Tokens: ${tokenCount} | Time: ${((Date.now() - startTime) / 1000).toFixed(2)}s`);
+                } else {
+                    console.error('Stream error:', error);
+                    document.getElementById('response').innerHTML += `\n\n❌ Error: ${error.message}`;
+                    updateStats('Error', error.message);
+                }
+            } finally {
+                isStreaming = false;
+                updateButtons(false);
+                controller = null;
+            }
+        }
+
+        function processStreamEvent(data) {
+            const responseDiv = document.getElementById('response');
+            
+            switch(data.type) {
+                case 'context':
+                    responseDiv.innerHTML += `<span class="context">🔍 ${data.message} (${data.context_rows} rows)</span>\n\n`;
+                    break;
+                case 'chunk':
+                    responseDiv.innerHTML += `<span class="token">${data.content}</span>`;
+                    tokenCount++;
+                    updateStats('Streaming...', `Tokens: ${tokenCount}`);
+                    break;
+                case 'complete':
+                    responseDiv.innerHTML += `\n\n<span class="complete">✅ Stream completed</span>`;
+                    console.log('Full response:', data.full_response);
+                    break;
+                case 'error':
+                    responseDiv.innerHTML += `\n\n<span class="error">❌ Error: ${data.error}</span>`;
+                    isStreaming = false;
+                    break;
+                default:
+                    responseDiv.innerHTML += `Unknown event type: ${data.type}\n`;
+            }
+            
+            // Auto-scroll to bottom
+            responseDiv.scrollTop = responseDiv.scrollHeight;
+        }
+
+        function stopStreaming() {
+            if (controller) {
+                controller.abort();
+                isStreaming = false;
+                updateButtons(false);
+            }
+        }
+
+        function clearResponse() {
+            document.getElementById('response').innerHTML = '';
+            updateStats('Ready');
+            tokenCount = 0;
+            
+            if (isStreaming) {
+                stopStreaming();
+            }
+        }
+
+        // Update temperature value display
+        document.getElementById('temperature').addEventListener('input', function(e) {
+            document.getElementById('tempValue').textContent = e.target.value;
+        });
+
+        // Auto-start with Ctrl+Enter
+        document.getElementById('question').addEventListener('keydown', function(e) {
+            if (e.key === 'Enter' && e.ctrlKey) {
+                e.preventDefault();
+                startStreaming();
+            }
+        });
+
+        // Initialize
+        updateStats('Ready');
+    </script>
+</body>
+</html>
