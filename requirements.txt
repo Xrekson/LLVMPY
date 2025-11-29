@@ -4,3 +4,12 @@ pandas
 numpy
 ollama
 python-multipart
+sqlalchemy
+aiofiles
+pydantic
+psycopg2-binary
+asyncpg
+pgvector
+sqlalchemy-utils
+alembic
+python-dotenv

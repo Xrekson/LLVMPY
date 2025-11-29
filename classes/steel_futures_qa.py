@@ -3,14 +3,18 @@ import numpy as np
 import ollama
 from typing import List, Dict, Any, Generator
 from classes.context_model import ContextModel
+from database.database import SteelFuturesData
+from sqlalchemy.orm import Session
+from sqlalchemy import text
 
 class SteelFuturesQA(ContextModel):
-    """Concrete implementation for Steel Futures data analysis with streaming support"""
+    """Concrete implementation for Steel Futures data analysis with PostgreSQL and pgvector"""
     
-    def __init__(self, embed_model: str = "mxbai-embed-large", llm_model: str = "deepseek-r1:1.5b"):
+    def __init__(self, embed_model: str = "mxbai-embed-large", llm_model: str = "deepseek-r1:7b"):
         self.embed_model = embed_model
         self.llm_model = llm_model
         self.data = None
+        self.current_file_id = None
         self.embeddings_cache = {}
         self._verify_models()
     
@@ -32,7 +36,7 @@ class SteelFuturesQA(ContextModel):
             print(f"✗ Error with LLM model '{self.llm_model}': {e}")
             raise
     
-    def load_data(self, data: pd.DataFrame) -> None:
+    def load_data(self, data: pd.DataFrame, file_id: int = None) -> None:
         """Load and prepare steel futures data"""
         required_columns = ['Date', 'Price', 'Open', 'High', 'Low', 'Change %']
         
@@ -41,10 +45,103 @@ class SteelFuturesQA(ContextModel):
             raise ValueError(f"Missing required columns: {missing}")
         
         self.data = data
+        self.current_file_id = file_id
         print(f"✓ Loaded {len(data)} rows of steel futures data")
         
         # Pre-process numeric columns
         self._preprocess_data()
+    
+    def load_from_database(self, db: Session, file_id: int = None) -> None:
+        """Load data from PostgreSQL database"""
+        try:
+            query = db.query(SteelFuturesData)
+            
+            if file_id:
+                query = query.filter(SteelFuturesData.file_id == file_id)
+                self.current_file_id = file_id
+            else:
+                # Load the most recent file
+                latest_file = db.query(SteelFuturesData.file_id).order_by(
+                    SteelFuturesData.created_at.desc()
+                ).first()
+                if latest_file:
+                    file_id = latest_file[0]
+                    self.current_file_id = file_id
+                    query = query.filter(SteelFuturesData.file_id == file_id)
+            
+            records = query.order_by(SteelFuturesData.date.desc()).all()
+            
+            if not records:
+                raise ValueError("No data found in database")
+            
+            # Convert to DataFrame
+            data_list = []
+            for record in records:
+                data_list.append({
+                    'Date': record.date,
+                    'Price': record.price,
+                    'Open': record.open_price,
+                    'High': record.high,
+                    'Low': record.low,
+                    'Vol.': record.volume,
+                    'Change %': record.change_percent,
+                    'content_text': record.content_text
+                })
+            
+            self.data = pd.DataFrame(data_list)
+            print(f"✓ Loaded {len(self.data)} rows from PostgreSQL (file_id: {file_id})")
+            
+            # Pre-process data
+            self._preprocess_data()
+            
+        except Exception as e:
+            raise ValueError(f"Error loading data from database: {str(e)}")
+    
+    def store_embeddings_in_db(self, db: Session) -> None:
+        """Generate and store embeddings in PostgreSQL with pgvector"""
+        if self.data is None or self.current_file_id is None:
+            raise ValueError("No data loaded or file_id not set")
+        
+        try:
+            print("🔄 Generating and storing embeddings in PostgreSQL...")
+            
+            for idx, row in self.data.iterrows():
+                row_text = self._row_to_text(row)
+                
+                # Get or create embedding
+                embedding = self.get_embedding(row_text)
+                
+                # Update the database record with embedding
+                db_record = db.query(SteelFuturesData).filter(
+                    SteelFuturesData.file_id == self.current_file_id,
+                    SteelFuturesData.date == row['Date']
+                ).first()
+                
+                if db_record:
+                    db_record.embedding = embedding
+                    db_record.content_text = row_text
+                else:
+                    # Create new record if not exists
+                    db_record = SteelFuturesData(
+                        file_id=self.current_file_id,
+                        date=row['Date'],
+                        price=row['Price'],
+                        open_price=row['Open'],
+                        high=row['High'],
+                        low=row['Low'],
+                        volume=row.get('Vol.', ''),
+                        change_percent=row['Change %'],
+                        content_text=row_text,
+                        embedding=embedding
+                    )
+                    db.add(db_record)
+            
+            db.commit()
+            print(f"✅ Stored {len(self.data)} embeddings in PostgreSQL with pgvector")
+            
+        except Exception as e:
+            db.rollback()
+            raise ValueError(f"Error storing embeddings: {str(e)}")
     
     def _preprocess_data(self) -> None:
         """Pre-process data for better analysis"""
@@ -105,14 +202,30 @@ class SteelFuturesQA(ContextModel):
             print(f"Error converting row to text: {e}")
             return str(row.to_dict())
     
-    def find_relevant_context(self, query: str, top_k: int = 5) -> str:
-        """Find most relevant context from steel data based on query"""
+    def find_relevant_context(self, query: str, top_k: int = 5, use_vector_search: bool = True) -> str:
+        """Find most relevant context from steel data"""
         if self.data is None:
             return "No data available. Please load data first."
         
         if top_k <= 0:
             top_k = 5
             
+        if use_vector_search and self.current_file_id:
+            # We'll use vector search when available, fallback to local search
+            try:
+                from database.database import SessionLocal
+                db = SessionLocal()
+                context = self.find_relevant_context_vector_search(db, query, top_k)
+                db.close()
+                return context
+            except Exception as e:
+                print(f"Vector search failed, falling back to local search: {e}")
+        
+        # Fallback to local similarity search
+        return self._find_relevant_context_local(query, top_k)
+    
+    def _find_relevant_context_local(self, query: str, top_k: int = 5) -> str:
+        """Fallback local similarity search"""
         query_embedding = self.get_embedding(query)
         
         # Calculate similarities for each row
@@ -129,6 +242,47 @@ class SteelFuturesQA(ContextModel):
         
         return "\n\n".join(top_contexts)
     
+    def find_relevant_context_vector_search(self, db: Session, query: str, top_k: int = 5) -> str:
+        """Find relevant context using PostgreSQL vector search with pgvector"""
+        if self.current_file_id is None:
+            raise ValueError("No file loaded for vector search")
+        
+        try:
+            # Get query embedding
+            query_embedding = self.get_embedding(query)
+            
+            # Convert to PostgreSQL vector format
+            embedding_array = "[" + ",".join(map(str, query_embedding)) + "]"
+            
+            # Perform vector similarity search using cosine distance
+            sql = text("""
+                SELECT content_text, 
+                       embedding <=> (:embedding)::vector as distance
+                FROM steel_futures_data 
+                WHERE file_id = :file_id 
+                AND embedding IS NOT NULL
+                ORDER BY distance ASC
+                LIMIT :top_k
+            """)
+            
+            result = db.execute(sql, {
+                "embedding": embedding_array,
+                "file_id": self.current_file_id,
+                "top_k": top_k
+            })
+            
+            top_contexts = [row[0] for row in result]
+            
+            if not top_contexts:
+                return "No relevant context found using vector search."
+            
+            print(f"✅ Found {len(top_contexts)} relevant contexts using PostgreSQL vector search")
+            return "\n\n".join(top_contexts)
+            
+        except Exception as e:
+            print(f"Vector search error: {e}")
+            raise
+    
     def query(self, question: str, **kwargs) -> Dict[str, Any]:
         """Query the steel futures data with a question (non-streaming)"""
         if self.data is None:
@@ -140,8 +294,9 @@ class SteelFuturesQA(ContextModel):
         
         top_k = kwargs.get('top_k', 5)
         temperature = kwargs.get('temperature', 0.1)
+        use_vector_search = kwargs.get('use_vector_search', True)
         
-        context = self.find_relevant_context(question, top_k=top_k)
+        context = self.find_relevant_context(question, top_k=top_k, use_vector_search=use_vector_search)
         
         prompt = f"""Based on the following steel futures data, please answer the question:
 
@@ -172,7 +327,9 @@ If the exact answer cannot be determined from the context, please state what inf
                 "context_used": context,
                 "model_used": self.llm_model,
                 "embedding_model_used": self.embed_model,
-                "context_rows_used": top_k
+                "context_rows_used": top_k,
+                "file_id": self.current_file_id,
+                "used_vector_search": use_vector_search
             }
             
         except Exception as e:
@@ -191,14 +348,17 @@ If the exact answer cannot be determined from the context, please state what inf
         
         top_k = kwargs.get('top_k', 5)
         temperature = kwargs.get('temperature', 0.1)
+        use_vector_search = kwargs.get('use_vector_search', True)
         
         # First get context
-        context = self.find_relevant_context(question, top_k=top_k)
+        context = self.find_relevant_context(question, top_k=top_k, use_vector_search=use_vector_search)
         
         yield {
             "type": "context", 
             "message": f"Retrieved {top_k} relevant data points",
-            "context_rows": top_k
+            "context_rows": top_k,
+            "file_id": self.current_file_id,
+            "used_vector_search": use_vector_search
         }
         
         prompt = f"""Based on the following steel futures data, please answer the question:
@@ -241,7 +401,8 @@ If the exact answer cannot be determined from the context, please state what inf
             yield {
                 "type": "complete",
                 "full_response": full_response,
-                "model_used": self.llm_model
+                "model_used": self.llm_model,
+                "file_id": self.current_file_id
             }
             
         except Exception as e:
@@ -261,7 +422,8 @@ If the exact answer cannot be determined from the context, please state what inf
                     "start": self.data['Date'].iloc[-1] if len(self.data) > 0 else "N/A",
                     "end": self.data['Date'].iloc[0] if len(self.data) > 0 else "N/A"
                 },
-                "cached_embeddings": len(self.embeddings_cache)
+                "cached_embeddings": len(self.embeddings_cache),
+                "current_file_id": self.current_file_id
             }
         
         return {
@@ -275,3 +437,7 @@ If the exact answer cannot be determined from the context, please state what inf
         """Clear cached embeddings"""
         self.embeddings_cache.clear()
         print("✓ Cleared embedding cache")
+    
+    def get_current_file_id(self) -> int:
+        """Get the current file ID being used"""
+        return self.current_file_id
